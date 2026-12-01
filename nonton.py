@@ -6,6 +6,7 @@ import glob
 import json
 import shutil
 import base64
+import random
 import tempfile
 import subprocess
 from urllib.parse import urlparse, parse_qs, unquote, quote
@@ -19,11 +20,21 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
+ANDROID_VR_UA = "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+
 BASE_DIR = os.path.expanduser("~/silent-stream")
 CONFIG_FILE = os.path.join(BASE_DIR, "session_config.json")
 COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
 YTDLP_CONFIG_DIR = os.path.expanduser("~/.config/yt-dlp")
 YTDLP_CONFIG_FILE = os.path.join(YTDLP_CONFIG_DIR, "config")
+YTDLP_CACHE_DIR = os.path.expanduser("~/.cache/yt-dlp")
+
+FALLBACK_CLIENTS = [
+    "android",
+    "android_vr,tv",
+    "web_embedded,mweb",
+    "web_safari"
+]
 
 server_instance = None
 
@@ -31,46 +42,53 @@ def ensure_dirs():
     os.makedirs(BASE_DIR, exist_ok=True)
     os.makedirs(YTDLP_CONFIG_DIR, exist_ok=True)
 
+def get_js_runtime():
+    for rt in ["node", "deno", "qjs"]:
+        if shutil.which(rt):
+            return rt
+    return None
+
 def clean_cookies_file():
-    """Membersihkan karakter CRLF (\r) atau spasi berlebih dari hasil copy-paste browser HP."""
     if not os.path.exists(COOKIES_FILE):
         return False
     try:
         with open(COOKIES_FILE, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.read().replace("\r\n", "\n").replace("\r", "\n").strip()
-        if not content:
+            raw_lines = f.read().replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+        repaired_lines = []
+        for line in raw_lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                repaired_lines.append(stripped)
+                continue
+
+            if stripped.count("\t") >= 6:
+                repaired_lines.append(stripped)
+            else:
+                if repaired_lines and not repaired_lines[-1].startswith("#"):
+                    repaired_lines[-1] += stripped
+                else:
+                    parts = re.split(r'\s+', stripped, maxsplit=6)
+                    if len(parts) == 7:
+                        repaired_lines.append("\t".join(parts))
+
+        valid_entries = [l for l in repaired_lines if not l.startswith("#") and l.count("\t") >= 6]
+        if not valid_entries:
             return False
+
+        header = "# Netscape HTTP Cookie File\n"
+        body = "\n".join(repaired_lines) + "\n"
+        if not body.startswith("# Netscape"):
+            body = header + body
+
         with open(COOKIES_FILE, "w", encoding="utf-8") as f:
-            f.write(content + "\n")
+            f.write(body)
         os.chmod(COOKIES_FILE, 0o600)
         return True
     except Exception:
         return False
-
-def sync_ytdlp_config():
-    """Menyinkronkan pengaturan klien & cookies ke konfigurasi global yt-dlp dan mpv."""
-    ensure_dirs()
-    cfg = load_session_config() or {}
-    has_valid_cookies = (
-        cfg.get("mode") == "google_cookies"
-        and os.path.exists(COOKIES_FILE)
-        and os.path.getsize(COOKIES_FILE) > 0
-    )
-
-    if has_valid_cookies:
-        # Klien tv, mweb, web_safari mendukung cookies tanpa memicu error 'page needs to be reloaded'
-        lines = [
-            '--extractor-args "youtube:player_client=tv,mweb,web_safari"',
-            f'--cookies "{COOKIES_FILE}"'
-        ]
-    else:
-        # Klien ios, tv dipakai khusus saat mode tanpa login
-        lines = [
-            '--extractor-args "youtube:player_client=ios,tv"'
-        ]
-
-    with open(YTDLP_CONFIG_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
 
 def load_session_config():
     if os.path.exists(CONFIG_FILE):
@@ -80,6 +98,30 @@ def load_session_config():
         except Exception:
             return None
     return None
+
+def sync_ytdlp_config():
+    ensure_dirs()
+    cfg = load_session_config() or {}
+    has_valid_cookies = (
+        cfg.get("mode") == "google_cookies"
+        and os.path.exists(COOKIES_FILE)
+        and os.path.getsize(COOKIES_FILE) > 0
+    )
+
+    lines = []
+    js_rt = get_js_runtime()
+    if js_rt:
+        lines.append(f"--js-runtimes {js_rt}")
+
+    if has_valid_cookies:
+        lines.append('--extractor-args "youtube:player_client=tv,web_safari"')
+        lines.append(f'--cookies "{COOKIES_FILE}"')
+    else:
+        lines.append('--extractor-args "youtube:player_client=android,android_vr,tv"')
+        lines.append(f'--user-agent "{ANDROID_VR_UA}"')
+
+    with open(YTDLP_CONFIG_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
 
 def save_session_config(mode, account_label="Default"):
     ensure_dirs()
@@ -92,38 +134,88 @@ def save_session_config(mode, account_label="Default"):
         json.dump(data, f, indent=4)
     sync_ytdlp_config()
 
+def fresh_session_reset(auto_triggered=False):
+    """Membersihkan cache, cookies, config sesi & membuat ulang konfigurasi seperti baru mulai."""
+    if auto_triggered:
+        print("\n[!] Terdeteksi indikasi verifikasi human / blokir sesi. Menjalankan pembersihan otomatis...")
+    else:
+        print("\n[*] Menjalankan pembersihan total sesi & cache...")
+
+    try:
+        subprocess.run(["yt-dlp", "--rm-cache-dir"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    except Exception:
+        pass
+
+    for target_path in [YTDLP_CACHE_DIR, CONFIG_FILE, COOKIES_FILE, YTDLP_CONFIG_FILE]:
+        try:
+            if os.path.isdir(target_path):
+                shutil.rmtree(target_path, ignore_errors=True)
+            elif os.path.isfile(target_path):
+                os.remove(target_path)
+        except Exception:
+            pass
+
+    ensure_dirs()
+    print("[✓] Cache, cookies & konfigurasi lama berhasil dibersihkan.")
+    setup_google_session(force=True)
+
 def edit_cookies_directly():
-    """Membuka editor nano langsung ke file cookies.txt agar tinggal tempel hasil copy ekstensi."""
     ensure_dirs()
     if not os.path.exists(COOKIES_FILE):
         with open(COOKIES_FILE, "w", encoding="utf-8") as f:
             f.write("")
 
-    print("\n--- EDITOR FILE COOKIES.TXT ---")
-    print("1. Jika file masih berisi cookies lama, hapus dulu (tahan Ctrl+K).")
-    print("2. Tempel (Paste) hasil Copy dari ekstensi 'Get cookies.txt LOCALLY'.")
+    print("\n--- EDITOR FILE COOKIES.TXT (MODE NO-WRAP) ---")
+    print("1. Hapus isi lama jika ada (tahan Ctrl+K).")
+    print("2. Tempel (Paste) hasil Copy (format Netscape) dari ekstensi browser.")
     print("3. Simpan & keluar: tekan Ctrl+O -> Enter -> Ctrl+X.")
     input("\nTekan Enter untuk membuka editor...")
 
-    editor = "nano" if shutil.which("nano") else "vi"
-    subprocess.run([editor, COOKIES_FILE])
+    if shutil.which("nano"):
+        subprocess.run(["nano", "-w", COOKIES_FILE])
+    else:
+        subprocess.run(["vi", COOKIES_FILE])
 
     if clean_cookies_file():
         save_session_config("google_cookies", "cookies.txt")
-        print("\n[✓] File cookies.txt berhasil disimpan & Sesi Google diaktifkan!")
+        print("\n[✓] Format Netscape valid! Cookies berhasil disimpan & Sesi Google aktif.")
     else:
-        print("\n[!] File cookies.txt masih kosong. Sesi belum diubah.")
+        print("\n[!] Isi cookies kosong atau format kolom Netscape tidak valid.")
     input("Tekan Enter untuk kembali...")
 
 def update_ytdlp_engine():
-    """Memperbarui yt-dlp ke versi terbaru untuk mengatasi perubahan sistem YouTube."""
-    print("\n[*] Memperbarui yt-dlp ke versi terbaru...")
+    print("\n[*] Membersihkan cache & memperbarui yt-dlp ke versi terbaru...")
     try:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-U", "yt-dlp"], check=False)
+        subprocess.run(["yt-dlp", "--rm-cache-dir"], check=False)
+        subprocess.run([sys.executable, "-m", "pip", "install", "-U", "--pre", "yt-dlp"], check=False)
         print("\n[✓] Proses update yt-dlp selesai!")
     except Exception as e:
         print(f"\n[!] Gagal menjalankan update: {e}")
     input("Tekan Enter untuk kembali...")
+
+def test_youtube_connection():
+    sync_ytdlp_config()
+    print("\n[*] Menguji ekstraksi stream YouTube dengan konfigurasi aktif...")
+    if not get_js_runtime():
+        print("[!] Peringatan: 'nodejs' belum terpasang di Termux. Jalankan: pkg install nodejs -y")
+
+    test_url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    try:
+        res = subprocess.run(
+            ["yt-dlp", "-f", "bestaudio/best", "-g", "--no-warnings", test_url],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=20
+        )
+        if res.returncode == 0 and res.stdout.strip().startswith("http"):
+            print("[✓] SUKSES! YouTube stream berhasil ditarik tanpa error.")
+        else:
+            print("[!] GAGAL menarik stream. Detail error dari yt-dlp:")
+            print(res.stderr.strip() or "Tidak ada output.")
+    except Exception as e:
+        print(f"[!] Error saat pengujian: {e}")
+    input("\nTekan Enter untuk kembali...")
 
 def find_downloaded_cookies():
     search_dirs = [
@@ -155,23 +247,22 @@ def setup_google_session(force=False):
     print("       SETUP SESI AKUN GOOGLE (SEKALI SAJA)       ")
     print("==================================================")
     print("Pilih metode sesi untuk memutar YouTube / YT Music:\n")
-    print("1. Tempel Isi Cookies Langsung via Editor (Paling Praktis)")
+    print("1. Tempel Isi Cookies Langsung via Editor (No-Wrap)")
     print("2. Impor dari File cookies.txt di Penyimpanan")
-    print("3. Lanjut Tanpa Login (Pakai jalur klien iOS/TV)")
+    print("3. Lanjut Tanpa Login (Pakai jalur klien Android / TV)")
     
     choice = input("\nPilihan [1/2/3]: ").strip()
 
     if choice == "1":
         edit_cookies_directly()
         if not load_session_config():
-            save_session_config("guest_ios_tv", "Guest (iOS/TV)")
+            save_session_config("guest_no_cookies", "Guest (Android/TV)")
 
     elif choice == "2":
         if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
             print(f"\n[✓] Terdeteksi file cookies lokal: {COOKIES_FILE}")
             use_local = input("Gunakan file cookies ini sekarang? [Y/n]: ").strip().lower()
-            if use_local != 'n':
-                clean_cookies_file()
+            if use_local != 'n' and clean_cookies_file():
                 save_session_config("google_cookies", "cookies.txt")
                 print("\n[✓] Akun Google berhasil tertaut!")
                 input("Tekan Enter untuk masuk ke Menu Utama...")
@@ -184,11 +275,11 @@ def setup_google_session(force=False):
             if use_auto != 'n':
                 if os.path.abspath(auto_file) != os.path.abspath(COOKIES_FILE):
                     shutil.copy2(auto_file, COOKIES_FILE)
-                clean_cookies_file()
-                save_session_config("google_cookies", os.path.basename(auto_file))
-                print("\n[✓] Akun Google berhasil tertaut!")
-                input("Tekan Enter untuk masuk ke Menu Utama...")
-                return
+                if clean_cookies_file():
+                    save_session_config("google_cookies", os.path.basename(auto_file))
+                    print("\n[✓] Akun Google berhasil tertaut!")
+                    input("Tekan Enter untuk masuk ke Menu Utama...")
+                    return
 
         manual_path = input("\nTempel path file cookies.txt: ").strip().strip('"').strip("'")
         if manual_path:
@@ -197,17 +288,20 @@ def setup_google_session(force=False):
         if manual_path and os.path.exists(manual_path) and os.path.getsize(manual_path) > 0:
             if os.path.abspath(manual_path) != os.path.abspath(COOKIES_FILE):
                 shutil.copy2(manual_path, COOKIES_FILE)
-            clean_cookies_file()
-            save_session_config("google_cookies", os.path.basename(manual_path))
-            print("\n[✓] Akun Google berhasil tertaut!")
+            if clean_cookies_file():
+                save_session_config("google_cookies", os.path.basename(manual_path))
+                print("\n[✓] Akun Google berhasil tertaut!")
+            else:
+                print("\n[!] Format cookies tidak valid. Beralih ke Mode Tanpa Login.")
+                save_session_config("guest_no_cookies", "Guest (Android/TV)")
         else:
-            print("\n[!] File tidak ditemukan. Beralih ke Mode Tanpa Login (iOS/TV).")
-            save_session_config("guest_ios_tv", "Guest (iOS/TV)")
+            print("\n[!] File tidak ditemukan. Beralih ke Mode Tanpa Login.")
+            save_session_config("guest_no_cookies", "Guest (Android/TV)")
         input("Tekan Enter untuk masuk ke Menu Utama...")
 
     else:
-        save_session_config("guest_ios_tv", "Guest (iOS/TV)")
-        print("\n[✓] Mode Tanpa Login (iOS/TV) disimpan!")
+        save_session_config("guest_no_cookies", "Guest (Android/TV)")
+        print("\n[✓] Mode Tanpa Login (Android/TV) disimpan!")
         input("Tekan Enter untuk masuk ke Menu Utama...")
 
 def start_local_proxy(remote_url, referer_url, port=8888):
@@ -276,14 +370,93 @@ def extract_yt_video_id(url):
     return None
 
 def search_yt_video_id(query):
+    """Mencari Video ID lewat klien web."""
     try:
-        cmd = ["yt-dlp", f"ytsearch1:{query}", "--print", "id", "--no-warnings"]
+        cmd = [
+            "yt-dlp",
+            "--ignore-config",
+            "--extractor-args", "youtube:player_client=web",
+            "--flat-playlist",
+            f"ytsearch1:{query}",
+            "--print", "id",
+            "--no-warnings"
+        ]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip().split('\n')[0]
     except Exception:
         pass
     return None
+
+def fetch_playlist_video_ids(playlist_url, limit=20):
+    ids = []
+    try:
+        cmd = [
+            "yt-dlp",
+            "--extractor-args", "youtube:player_client=web",
+            "--flat-playlist",
+            "--playlist-end", str(limit),
+            "--print", "id",
+            "--no-warnings",
+            playlist_url
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+        if res.returncode == 0 and res.stdout.strip():
+            for line in res.stdout.strip().splitlines():
+                vid = line.strip()
+                if vid and vid not in ids:
+                    ids.append(vid)
+    except Exception:
+        pass
+    return ids
+
+def fetch_auto_radio_items(vid_id, query_label="", limit=12):
+    """Mengambil daftar lagu Auto-Radio (RD mix dulu, lalu fallback ke pencarian terkait)."""
+    items = []
+    seen_ids = {vid_id}
+
+    radio_url = f"https://www.youtube.com/watch?v={vid_id}&list=RD{vid_id}"
+    for r_id in fetch_playlist_video_ids(radio_url, limit=limit + 2):
+        if r_id not in seen_ids:
+            seen_ids.add(r_id)
+            items.append((f"https://www.youtube.com/watch?v={r_id}", f"Radio ({r_id})"))
+            if len(items) >= limit:
+                return items
+
+    search_terms = []
+    if query_label:
+        artist_part = query_label.split(" - ")[-1].strip() if " - " in query_label else ""
+        if artist_part:
+            search_terms.append(artist_part)
+        search_terms.append(query_label)
+
+    for term in search_terms:
+        try:
+            cmd = [
+                "yt-dlp",
+                "--ignore-config",
+                "--extractor-args", "youtube:player_client=web",
+                "--flat-playlist",
+                "--playlist-end", str(limit + 3),
+                f"ytsearch{limit + 3}:{term}",
+                "--print", "%(id)s\t%(title)s",
+                "--no-warnings"
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=18)
+            if res.returncode == 0 and res.stdout.strip():
+                for line in res.stdout.strip().splitlines():
+                    parts = line.split("\t", 1)
+                    r_id = parts[0].strip()
+                    r_title = parts[1].strip() if len(parts) > 1 and parts[1].strip() else f"Radio ({r_id})"
+                    if r_id and r_id not in seen_ids:
+                        seen_ids.add(r_id)
+                        items.append((f"https://www.youtube.com/watch?v={r_id}", r_title))
+                        if len(items) >= limit:
+                            return items
+        except Exception:
+            continue
+
+    return items
 
 def is_episode_url(url):
     url_lower = url.lower()
@@ -350,29 +523,78 @@ def parse_spotify_url(spotify_url):
 
     return tracks
 
-def build_m3u_from_tracks(tracks):
-    fd, m3u_path = tempfile.mkstemp(suffix=".m3u", prefix="silent_spotify_")
-    with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        f.write("#EXTM3U\n")
-        for query in tracks:
-            f.write(f"#EXTINF:-1,{query}\n")
-            f.write(f"ytdl://ytsearch1:{query}\n")
-    return m3u_path
+def stream_single_yt_piped(yt_url, label=""):
+    """Mengalirkan audio YouTube lewat pipa yt-dlp -> mpv dengan deteksi bot-check & fallback klien."""
+    if label:
+        print(f"[▶] Memutar: {label}")
+
+    bot_check_detected = False
+
+    for idx, client_arg in enumerate(FALLBACK_CLIENTS):
+        if idx > 0:
+            print(f"[*] Mencoba jalur klien alternatif: {client_arg}...")
+
+        ytdlp_cmd = [
+            "yt-dlp",
+            "-f", "bestaudio/best",
+            "--no-playlist",
+            "--no-warnings",
+            "--extractor-args", f"youtube:player_client={client_arg}",
+            "-o", "-",
+            yt_url
+        ]
+        ytdlp_proc = subprocess.Popen(
+            ytdlp_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=False
+        )
+        mpv_proc = subprocess.Popen(
+            [
+                "mpv",
+                "--no-video",
+                "--term-osd-bar",
+                "-"
+            ],
+            stdin=ytdlp_proc.stdout
+        )
+        if ytdlp_proc.stdout:
+            ytdlp_proc.stdout.close()
+
+        err_output = ""
+        try:
+            mpv_proc.wait()
+            if ytdlp_proc.stderr:
+                err_output = ytdlp_proc.stderr.read().decode("utf-8", errors="ignore")
+            ytdlp_proc.wait()
+
+            lower_err = err_output.lower()
+            if any(k in lower_err for k in ["sign in to confirm", "not a bot", "bot", "login required", "captcha"]):
+                bot_check_detected = True
+
+            if ytdlp_proc.returncode == 0:
+                return "ok"
+        except KeyboardInterrupt:
+            mpv_proc.terminate()
+            if ytdlp_proc.poll() is None:
+                ytdlp_proc.terminate()
+            raise
+        finally:
+            if ytdlp_proc.poll() is None:
+                ytdlp_proc.terminate()
+
+    if bot_check_detected:
+        return "bot_check"
+
+    print("[!] Semua jalur klien gagal pada video ini, lanjut ke antrean berikutnya...")
+    return "skip"
 
 def play_audio_playlist(url, shuffle=False, auto_radio=True):
     sync_ytdlp_config()
-    mpv_cmd = [
-        "mpv",
-        "--no-video",
-        "--ytdl-format=bestaudio/best",
-        "--ytdl-raw-options=yes-playlist=",
-        "--term-osd-bar"
-    ]
-    if shuffle:
-        mpv_cmd.append("--shuffle")
+    if not get_js_runtime():
+        print("[!] Info: 'nodejs' belum terpasang. Jika muncul error YouTube, jalankan: pkg install nodejs -y")
 
-    temp_m3u = None
-    target_source = url
+    queue = []
 
     if is_spotify(url):
         tracks = parse_spotify_url(url)
@@ -380,45 +602,70 @@ def play_audio_playlist(url, shuffle=False, auto_radio=True):
             print("[!] Lagu tidak ditemukan. Pastikan link Spotify valid & publik.\n")
             return
 
-        if len(tracks) == 1 and auto_radio:
+        if len(tracks) == 1:
             print(f"[✓] Lagu ditemukan: '{tracks[0]}'")
-            print("[*] Mengaktifkan Auto-Radio YouTube Music untuk lagu lanjutan...")
             vid_id = search_yt_video_id(tracks[0])
-            if vid_id:
-                target_source = f"https://www.youtube.com/watch?v={vid_id}&list=RD{vid_id}"
-            else:
-                temp_m3u = build_m3u_from_tracks(tracks)
-                target_source = temp_m3u
+            if not vid_id:
+                print("[!] Gagal menemukan video YouTube untuk lagu tersebut.\n")
+                return
+            queue.append((f"https://www.youtube.com/watch?v={vid_id}", tracks[0]))
+            if auto_radio:
+                print(f"[✓] Video ID ditemukan ({vid_id}) -> Mengambil antrean Auto-Radio...")
+                radio_items = fetch_auto_radio_items(vid_id, query_label=tracks[0], limit=12)
+                print(f"[✓] Antrean Auto-Radio siap: +{len(radio_items)} lagu lanjutan.")
+                queue.extend(radio_items)
         else:
-            print(f"[✓] Berhasil memuat {len(tracks)} lagu dari Spotify!")
-            temp_m3u = build_m3u_from_tracks(tracks)
-            target_source = temp_m3u
+            print(f"[✓] Berhasil memuat {len(tracks)} lagu dari Spotify! Mengonversi ke antrean...")
+            for query in tracks:
+                vid_id = search_yt_video_id(query)
+                if vid_id:
+                    queue.append((f"https://www.youtube.com/watch?v={vid_id}", query))
 
     elif is_youtube(url):
+        vid_id = extract_yt_video_id(url)
         if "list=" in url:
-            print("[*] Terdeteksi Playlist YouTube / YT Music! Lagu akan otomatis lanjut.")
-        elif auto_radio:
-            vid_id = extract_yt_video_id(url)
-            if vid_id:
-                print("[*] Lagu tunggal terdeteksi -> Mengaktifkan Auto-Radio (Mix Lanjutan)...")
-                target_source = f"https://www.youtube.com/watch?v={vid_id}&list=RD{vid_id}"
+            print("[*] Terdeteksi Playlist YouTube / YT Music! Mengambil daftar lagu...")
+            pl_ids = fetch_playlist_video_ids(url, limit=25)
+            for pid in pl_ids:
+                queue.append((f"https://www.youtube.com/watch?v={pid}", f"YT ({pid})"))
+            if not queue and vid_id:
+                queue.append((f"https://www.youtube.com/watch?v={vid_id}", f"YT ({vid_id})"))
+        elif vid_id:
+            queue.append((f"https://www.youtube.com/watch?v={vid_id}", f"YT ({vid_id})"))
+            if auto_radio:
+                print("[*] Lagu tunggal terdeteksi -> Mengambil antrean Auto-Radio...")
+                radio_items = fetch_auto_radio_items(vid_id, query_label="", limit=12)
+                print(f"[✓] Antrean Auto-Radio siap: +{len(radio_items)} lagu lanjutan.")
+                queue.extend(radio_items)
+        else:
+            queue.append((url, url))
+    else:
+        queue.append((url, url))
 
-    mpv_cmd.append(target_source)
+    if not queue:
+        print("[!] Antrean kosong.\n")
+        return
+
+    if shuffle and len(queue) > 1:
+        first_item = queue[0]
+        rest_items = queue[1:]
+        random.shuffle(rest_items)
+        queue = [first_item] + rest_items
 
     print("\n--- KONTROL PLAYER DI TERMINAL ---")
-    print(" [Enter] / [>] : Lagu berikutnya   |   [<] : Lagu sebelumnya")
-    print(" [Spasi]       : Pause / Resume    |   [q] : Berhenti\n")
+    print(" [q] di mpv : Lanjut ke lagu berikutnya   |   [Ctrl+C] : Hentikan antrean\n")
 
     try:
-        subprocess.run(mpv_cmd)
+        for idx, (item_url, item_label) in enumerate(queue, 1):
+            print(f"[{idx}/{len(queue)}] ", end="")
+            status = stream_single_yt_piped(item_url, label=item_label)
+            if status == "bot_check":
+                fresh_session_reset(auto_triggered=True)
+                break
+    except KeyboardInterrupt:
+        print("\n[*] Pemutaran dihentikan.\n")
     except FileNotFoundError:
         print("[!] 'mpv' belum terpasang. Jalankan: pkg install mpv")
-    finally:
-        if temp_m3u and os.path.exists(temp_m3u):
-            try:
-                os.remove(temp_m3u)
-            except Exception:
-                pass
 
 def extract_blogger_stream(url):
     try:
@@ -734,20 +981,26 @@ def main():
         os.system('clear' if os.name == 'posix' else 'cls')
         cfg = load_session_config() or {}
         has_cookies = cfg.get("mode") == "google_cookies" and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
-        status_sesi = "Aktif (Google Cookies)" if has_cookies else "Aktif (Client iOS/TV)"
+        status_sesi = "Aktif (Google Cookies)" if has_cookies else "Aktif (Android/TV)"
+        js_status = get_js_runtime() or "Tidak Ada (Install nodejs!)"
 
         print("==================================================")
-        print("     SILENT-STREAM (ONE-TIME SESSION v22)         ")
+        print("     SILENT-STREAM (ONE-TIME SESSION v35)         ")
         print("==================================================")
         print(f" Status Sesi : {status_sesi}")
+        print(f" JS Runtime  : {js_status}")
         print("--------------------------------------------------")
         print(" 1. Stream Video (Otakudesu / Episode / YT)")
         print(" 2. Stream Audio & Auto-Radio (YT Music / Spotify)")
-        print(" 3. Tempel / Edit File cookies.txt (Buka Editor)")
-        print(" 4. Pengaturan Sesi & Update yt-dlp")
+        print(" 3. Tempel / Edit File cookies.txt (Editor No-Wrap)")
+        print(" 4. Pengaturan Sesi, Tes YouTube & Update yt-dlp")
         print(" 0. Keluar")
         
-        choice = input("\nPilihan [1/2/3/4/0]: ").strip()
+        try:
+            choice = input("\nPilihan [1/2/3/4/0]: ").strip()
+        except KeyboardInterrupt:
+            print("\n")
+            break
 
         if choice in ["0", "exit", "q"]:
             break
@@ -760,7 +1013,11 @@ def main():
             
             while True:
                 print("\n--------------------------------------------------")
-                url = input("Tempel Link (atau ketik 'q' untuk ke Menu Utama): ").strip()
+                try:
+                    url = input("Tempel Link (atau ketik 'q' untuk ke Menu Utama): ").strip()
+                except KeyboardInterrupt:
+                    print()
+                    break
                 if url.lower() in ["q", "exit", "menu"]:
                     break
                 if url:
@@ -768,15 +1025,23 @@ def main():
 
         elif choice == "2":
             print("\n--- MODE STREAM AUDIO & AUTO-RADIO ---")
-            radio_ans = input("Aktifkan Auto-Radio (lanjut lagu otomatis jika link tunggal)? [Y/n]: ").strip().lower()
-            is_radio = (radio_ans != 'n')
+            try:
+                radio_ans = input("Aktifkan Auto-Radio (lanjut lagu otomatis jika link tunggal)? [Y/n]: ").strip().lower()
+                is_radio = (radio_ans != 'n')
 
-            shuffle_ans = input("Aktifkan mode Shuffle / Acak? [y/N]: ").strip().lower()
-            is_shuffle = (shuffle_ans == 'y')
+                shuffle_ans = input("Aktifkan mode Shuffle / Acak? [y/N]: ").strip().lower()
+                is_shuffle = (shuffle_ans == 'y')
+            except KeyboardInterrupt:
+                print()
+                continue
 
             while True:
                 print("\n--------------------------------------------------")
-                url = input("Tempel Link Lagu/Playlist YT Music atau Spotify ('q' kembali): ").strip()
+                try:
+                    url = input("Tempel Link Lagu/Playlist YT Music atau Spotify ('q' kembali): ").strip()
+                except KeyboardInterrupt:
+                    print()
+                    break
                 if url.lower() in ["q", "exit", "menu"]:
                     break
                 if url:
@@ -787,13 +1052,28 @@ def main():
 
         elif choice == "4":
             print("\n--- PENGATURAN SESI & MAINTENANCE ---")
-            print("1. Ganti / Atur Ulang Mode Sesi")
-            print("2. Update yt-dlp (Perbaiki error reload / YouTube berubah)")
-            sub = input("Pilihan [1/2]: ").strip()
+            print("1. Tes Koneksi YouTube (Cek apakah konfigurasi valid)")
+            print("2. Reset ke Mode Tanpa Cookies (Android/TV)")
+            print("3. Ganti / Atur Ulang Mode Sesi")
+            print("4. Update yt-dlp Nightly")
+            print("5. Pembersihan Total / Mulai Ulang Sesi dari Awal")
+            try:
+                sub = input("Pilihan [1/2/3/4/5]: ").strip()
+            except KeyboardInterrupt:
+                print()
+                continue
             if sub == "1":
-                setup_google_session(force=True)
+                test_youtube_connection()
             elif sub == "2":
+                save_session_config("guest_no_cookies", "Guest (Android/TV)")
+                print("\n[✓] Beralih ke Mode Tanpa Cookies (Android/TV)!")
+                input("Tekan Enter untuk kembali...")
+            elif sub == "3":
+                setup_google_session(force=True)
+            elif sub == "4":
                 update_ytdlp_engine()
+            elif sub == "5":
+                fresh_session_reset(auto_triggered=False)
 
 if __name__ == "__main__":
     main()
