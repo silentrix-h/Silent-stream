@@ -74,7 +74,7 @@ def find_downloaded_cookies():
     for d in search_dirs:
         if os.path.isdir(d):
             for fpath in glob.glob(os.path.join(d, "*cookie*.txt")):
-                if os.path.isfile(fpath):
+                if os.path.isfile(fpath) and os.path.getsize(fpath) > 0:
                     candidates.append(fpath)
     if candidates:
         candidates.sort(key=os.path.getmtime, reverse=True)
@@ -96,38 +96,52 @@ def setup_google_session(force=False):
     print("==================================================")
     print("Agar YouTube / YT Music tidak meminta verifikasi")
     print("bot saat memutar Auto-Radio atau playlist panjang,")
-    print("pilih metode sesi di bawah ini (cukup 1x seumur hidup):\n")
+    print("pilih metode sesi di bawah ini (cukup 1x):\n")
     print("1. Hubungkan Akun Google via cookies.txt (Paling Kebal Bot)")
     print("2. Lanjut Tanpa Login (Pakai jalur klien iOS/TV)")
     
     choice = input("\nPilihan [1/2]: ").strip()
 
     if choice == "1":
-        print("\n--- CARA EKSPOR COOKIES (CUKUP 1 KALI) ---")
-        print("1. Buka browser HP (Kiwi / Lemur / Firefox) yang sudah login Google.")
-        print("2. Pasang ekstensi 'Get cookies.txt LOCALLY'.")
-        print("3. Buka music.youtube.com lalu klik Export -> simpan ke folder Download.")
-        
+        # Cek dulu apakah ~/silent-stream/cookies.txt sudah ada dan tidak kosong
+        if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+            print(f"\n[✓] Terdeteksi file cookies lokal: {COOKIES_FILE}")
+            use_local = input("Gunakan file cookies ini sekarang? [Y/n]: ").strip().lower()
+            if use_local != 'n':
+                os.chmod(COOKIES_FILE, 0o600)
+                save_session_config("google_cookies", "cookies.txt")
+                print("\n[✓] Akun Google berhasil tertaut! Besok tidak perlu login lagi.")
+                input("Tekan Enter untuk masuk ke Menu Utama...")
+                return
+
+        # Cek otomatis di folder Download HP
         auto_file = find_downloaded_cookies()
         if auto_file:
             print(f"\n[✓] Terdeteksi file cookies di HP: {auto_file}")
             use_auto = input("Gunakan file ini sekarang? [Y/n]: ").strip().lower()
             if use_auto != 'n':
-                shutil.copy2(auto_file, COOKIES_FILE)
+                if os.path.abspath(auto_file) != os.path.abspath(COOKIES_FILE):
+                    shutil.copy2(auto_file, COOKIES_FILE)
                 os.chmod(COOKIES_FILE, 0o600)
                 save_session_config("google_cookies", os.path.basename(auto_file))
                 print("\n[✓] Akun Google berhasil tertaut! Besok tidak perlu login lagi.")
                 input("Tekan Enter untuk masuk ke Menu Utama...")
                 return
 
-        manual_path = input("\nTempel path file cookies.txt (contoh: /sdcard/Download/cookies.txt): ").strip()
-        if manual_path and os.path.exists(manual_path):
-            shutil.copy2(manual_path, COOKIES_FILE)
+        print("\n--- INPUT PATH MANUAL ---")
+        print("Pastikan file cookies.txt tidak kosong (0 byte).")
+        manual_path = input("Tempel path file cookies.txt: ").strip().strip('"').strip("'")
+        if manual_path:
+            manual_path = os.path.expanduser(manual_path)
+
+        if manual_path and os.path.exists(manual_path) and os.path.getsize(manual_path) > 0:
+            if os.path.abspath(manual_path) != os.path.abspath(COOKIES_FILE):
+                shutil.copy2(manual_path, COOKIES_FILE)
             os.chmod(COOKIES_FILE, 0o600)
             save_session_config("google_cookies", os.path.basename(manual_path))
             print("\n[✓] Akun Google berhasil tertaut! Besok tidak perlu login lagi.")
         else:
-            print("\n[!] File tidak ditemukan. Sementara beralih ke Mode Tanpa Login (iOS/TV).")
+            print("\n[!] File tidak ditemukan atau isinya kosong. Sementara beralih ke Mode Tanpa Login (iOS/TV).")
             save_session_config("guest_ios_tv", "Guest (iOS/TV)")
         input("Tekan Enter untuk masuk ke Menu Utama...")
 
@@ -657,16 +671,15 @@ def stream_media(url, yt_mode="1"):
         print(f"[!] Gagal membuka player: {e}")
 
 def main():
-    # Jalankan pengecekan sesi Google satu kali di awal sebelum menu tampil
     setup_google_session(force=False)
 
     while True:
         os.system('clear' if os.name == 'posix' else 'cls')
         cfg = load_session_config() or {}
-        status_sesi = "Aktif (Google Cookies)" if cfg.get("mode") == "google_cookies" and os.path.exists(COOKIES_FILE) else "Aktif (Client iOS/TV)"
+        status_sesi = "Aktif (Google Cookies)" if cfg.get("mode") == "google_cookies" and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0 else "Aktif (Client iOS/TV)"
 
         print("==================================================")
-        print("     SILENT-STREAM (ONE-TIME SESSION v20)         ")
+        print("     SILENT-STREAM (ONE-TIME SESSION v21)         ")
         print("==================================================")
         print(f" Status Sesi : {status_sesi}")
         print("--------------------------------------------------")
