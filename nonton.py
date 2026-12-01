@@ -411,12 +411,33 @@ def fetch_playlist_video_ids(playlist_url, limit=20):
     return ids
 
 def fetch_auto_radio_items(vid_id, query_label="", limit=12):
-    """Mengambil daftar lagu Auto-Radio (RD mix dulu, lalu fallback ke pencarian terkait)."""
+    """Mengambil daftar lagu berbeda untuk Auto-Radio (menghindari variasi/cover lagu yang sama)."""
     items = []
     seen_ids = {vid_id}
+    seen_titles = set()
+
+    song_title = ""
+    artist_name = ""
+    if " - " in query_label:
+        parts = query_label.split(" - ", 1)
+        song_title = parts[0].strip().lower()
+        artist_name = parts[1].strip().lower()
+        seen_titles.add(song_title)
+    elif query_label:
+        song_title = query_label.strip().lower()
+        seen_titles.add(song_title)
+
+    def is_same_song_title(title_text):
+        t_low = title_text.lower()
+        if song_title and len(song_title) >= 2:
+            if re.search(r'\b' + re.escape(song_title) + r'\b', t_low):
+                return True
+        if t_low in seen_titles:
+            return True
+        return False
 
     radio_url = f"https://www.youtube.com/watch?v={vid_id}&list=RD{vid_id}"
-    for r_id in fetch_playlist_video_ids(radio_url, limit=limit + 2):
+    for r_id in fetch_playlist_video_ids(radio_url, limit=limit + 5):
         if r_id not in seen_ids:
             seen_ids.add(r_id)
             items.append((f"https://www.youtube.com/watch?v={r_id}", f"Radio ({r_id})"))
@@ -424,11 +445,12 @@ def fetch_auto_radio_items(vid_id, query_label="", limit=12):
                 return items
 
     search_terms = []
-    if query_label:
-        artist_part = query_label.split(" - ")[-1].strip() if " - " in query_label else ""
-        if artist_part:
-            search_terms.append(artist_part)
-        search_terms.append(query_label)
+    if artist_name:
+        search_terms.append(f"{artist_name} songs")
+        search_terms.append(f"{artist_name} music")
+    if song_title and not artist_name:
+        search_terms.append(f"{song_title} playlist music")
+    search_terms.append("popular music songs")
 
     for term in search_terms:
         try:
@@ -437,8 +459,8 @@ def fetch_auto_radio_items(vid_id, query_label="", limit=12):
                 "--ignore-config",
                 "--extractor-args", "youtube:player_client=web",
                 "--flat-playlist",
-                "--playlist-end", str(limit + 3),
-                f"ytsearch{limit + 3}:{term}",
+                "--playlist-end", str(limit + 8),
+                f"ytsearch{limit + 8}:{term}",
                 "--print", "%(id)s\t%(title)s",
                 "--no-warnings"
             ]
@@ -448,11 +470,15 @@ def fetch_auto_radio_items(vid_id, query_label="", limit=12):
                     parts = line.split("\t", 1)
                     r_id = parts[0].strip()
                     r_title = parts[1].strip() if len(parts) > 1 and parts[1].strip() else f"Radio ({r_id})"
-                    if r_id and r_id not in seen_ids:
-                        seen_ids.add(r_id)
-                        items.append((f"https://www.youtube.com/watch?v={r_id}", r_title))
-                        if len(items) >= limit:
-                            return items
+                    if not r_id or r_id in seen_ids:
+                        continue
+                    if is_same_song_title(r_title):
+                        continue
+                    seen_ids.add(r_id)
+                    seen_titles.add(r_title.lower())
+                    items.append((f"https://www.youtube.com/watch?v={r_id}", r_title))
+                    if len(items) >= limit:
+                        return items
         except Exception:
             continue
 
@@ -985,7 +1011,7 @@ def main():
         js_status = get_js_runtime() or "Tidak Ada (Install nodejs!)"
 
         print("==================================================")
-        print("     SILENT-STREAM (ONE-TIME SESSION v35)         ")
+        print("     SILENT-STREAM (ONE-TIME SESSION v36)         ")
         print("==================================================")
         print(f" Status Sesi : {status_sesi}")
         print(f" JS Runtime  : {js_status}")
