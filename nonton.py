@@ -2,7 +2,9 @@
 import os
 import re
 import sys
+import glob
 import json
+import shutil
 import base64
 import tempfile
 import subprocess
@@ -17,7 +19,122 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
+BASE_DIR = os.path.expanduser("~/silent-stream")
+CONFIG_FILE = os.path.join(BASE_DIR, "session_config.json")
+COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
+YTDLP_CONFIG_DIR = os.path.expanduser("~/.config/yt-dlp")
+YTDLP_CONFIG_FILE = os.path.join(YTDLP_CONFIG_DIR, "config")
+
 server_instance = None
+
+def ensure_dirs():
+    os.makedirs(BASE_DIR, exist_ok=True)
+    os.makedirs(YTDLP_CONFIG_DIR, exist_ok=True)
+
+def sync_ytdlp_config():
+    """Menyinkronkan pengaturan anti-bot & cookies ke konfigurasi global yt-dlp dan mpv."""
+    ensure_dirs()
+    lines = [
+        '--extractor-args "youtube:player_client=ios,tv"'
+    ]
+    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+        lines.append(f'--cookies "{COOKIES_FILE}"')
+
+    with open(YTDLP_CONFIG_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+def load_session_config():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return None
+    return None
+
+def save_session_config(mode, account_label="Default"):
+    ensure_dirs()
+    data = {
+        "initialized": True,
+        "mode": mode,
+        "account_label": account_label
+    }
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4)
+    sync_ytdlp_config()
+
+def find_downloaded_cookies():
+    """Mencari file cookies.txt terbaru secara otomatis di penyimpanan HP."""
+    search_dirs = [
+        "/sdcard/Download",
+        os.path.expanduser("~/storage/downloads"),
+        os.path.expanduser("~/downloads")
+    ]
+    candidates = []
+    for d in search_dirs:
+        if os.path.isdir(d):
+            for fpath in glob.glob(os.path.join(d, "*cookie*.txt")):
+                if os.path.isfile(fpath):
+                    candidates.append(fpath)
+    if candidates:
+        candidates.sort(key=os.path.getmtime, reverse=True)
+        return candidates[0]
+    return None
+
+def setup_google_session(force=False):
+    """Setup sesi akun Google satu kali sebelum masuk ke menu utama."""
+    ensure_dirs()
+    cfg = load_session_config()
+
+    if cfg and cfg.get("initialized") and not force:
+        sync_ytdlp_config()
+        return
+
+    os.system('clear' if os.name == 'posix' else 'cls')
+    print("==================================================")
+    print("       SETUP SESI AKUN GOOGLE (SEKALI SAJA)       ")
+    print("==================================================")
+    print("Agar YouTube / YT Music tidak meminta verifikasi")
+    print("bot saat memutar Auto-Radio atau playlist panjang,")
+    print("pilih metode sesi di bawah ini (cukup 1x seumur hidup):\n")
+    print("1. Hubungkan Akun Google via cookies.txt (Paling Kebal Bot)")
+    print("2. Lanjut Tanpa Login (Pakai jalur klien iOS/TV)")
+    
+    choice = input("\nPilihan [1/2]: ").strip()
+
+    if choice == "1":
+        print("\n--- CARA EKSPOR COOKIES (CUKUP 1 KALI) ---")
+        print("1. Buka browser HP (Kiwi / Lemur / Firefox) yang sudah login Google.")
+        print("2. Pasang ekstensi 'Get cookies.txt LOCALLY'.")
+        print("3. Buka music.youtube.com lalu klik Export -> simpan ke folder Download.")
+        
+        auto_file = find_downloaded_cookies()
+        if auto_file:
+            print(f"\n[✓] Terdeteksi file cookies di HP: {auto_file}")
+            use_auto = input("Gunakan file ini sekarang? [Y/n]: ").strip().lower()
+            if use_auto != 'n':
+                shutil.copy2(auto_file, COOKIES_FILE)
+                os.chmod(COOKIES_FILE, 0o600)
+                save_session_config("google_cookies", os.path.basename(auto_file))
+                print("\n[✓] Akun Google berhasil tertaut! Besok tidak perlu login lagi.")
+                input("Tekan Enter untuk masuk ke Menu Utama...")
+                return
+
+        manual_path = input("\nTempel path file cookies.txt (contoh: /sdcard/Download/cookies.txt): ").strip()
+        if manual_path and os.path.exists(manual_path):
+            shutil.copy2(manual_path, COOKIES_FILE)
+            os.chmod(COOKIES_FILE, 0o600)
+            save_session_config("google_cookies", os.path.basename(manual_path))
+            print("\n[✓] Akun Google berhasil tertaut! Besok tidak perlu login lagi.")
+        else:
+            print("\n[!] File tidak ditemukan. Sementara beralih ke Mode Tanpa Login (iOS/TV).")
+            save_session_config("guest_ios_tv", "Guest (iOS/TV)")
+        input("Tekan Enter untuk masuk ke Menu Utama...")
+
+    else:
+        save_session_config("guest_ios_tv", "Guest (iOS/TV)")
+        print("\n[✓] Mode Tanpa Login (iOS/TV) disimpan! Besok langsung masuk menu.")
+        input("Tekan Enter untuk masuk ke Menu Utama...")
 
 def start_local_proxy(remote_url, referer_url, port=8888):
     """Proxy lokal sementara di 127.0.0.1 agar pemutar HP bisa memutar video CDN terproteksi."""
@@ -88,7 +205,7 @@ def extract_yt_video_id(url):
 def search_yt_video_id(query):
     try:
         cmd = ["yt-dlp", f"ytsearch1:{query}", "--print", "id", "--no-warnings"]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=12)
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip().split('\n')[0]
     except Exception:
@@ -116,7 +233,6 @@ def parse_spotify_url(spotify_url):
     clean_url = normalize_spotify_url(spotify_url)
 
     try:
-        # 1. Coba melalui Spotify Embed (setelah /intl-id/ dibersihkan)
         embed_url = clean_url.replace("open.spotify.com/", "open.spotify.com/embed/")
         res = requests.get(embed_url, headers=HEADERS, timeout=12)
         soup = BeautifulSoup(res.text, 'html.parser')
@@ -126,7 +242,6 @@ def parse_spotify_url(spotify_url):
             data = json.loads(next_data.string)
             entity = data.get('props', {}).get('pageProps', {}).get('state', {}).get('data', {}).get('entity', {})
             
-            # Jika berupa playlist / album
             track_list = entity.get('trackList', [])
             for item in track_list:
                 title = item.get('title', '').strip()
@@ -134,14 +249,12 @@ def parse_spotify_url(spotify_url):
                 if title:
                     tracks.append(f"{title} - {subtitle}" if subtitle else title)
 
-            # Jika berupa single track di dalam entity
             if not tracks and entity.get('name'):
                 t_name = entity.get('name', '').strip()
                 artists = [a.get('name', '') for a in entity.get('artists', []) if a.get('name')]
                 artist_str = ", ".join(artists)
                 tracks.append(f"{t_name} - {artist_str}" if artist_str else t_name)
 
-        # 2. Fallback via Endpoint Resmi oEmbed Spotify
         if not tracks:
             oembed_url = f"https://open.spotify.com/oembed?url={quote(clean_url)}"
             ores = requests.get(oembed_url, headers=HEADERS, timeout=10)
@@ -151,12 +264,10 @@ def parse_spotify_url(spotify_url):
                 if title:
                     tracks.append(title)
 
-        # 3. Fallback terakhir via <title> halaman HTML utama
         if not tracks:
             res_main = requests.get(clean_url, headers=HEADERS, timeout=12)
             soup_main = BeautifulSoup(res_main.text, 'html.parser')
             if soup_main.title and soup_main.title.string:
-                # Biasanya format title: "Judul Lagu - song and lyrics by Nama Artis | Spotify"
                 raw_title = soup_main.title.string.replace("| Spotify", "").strip()
                 raw_title = re.sub(r'\s*-\s*song and lyrics by\s*', ' - ', raw_title, flags=re.IGNORECASE)
                 raw_title = re.sub(r'\s*-\s*Single by\s*', ' - ', raw_title, flags=re.IGNORECASE)
@@ -178,6 +289,7 @@ def build_m3u_from_tracks(tracks):
     return m3u_path
 
 def play_audio_playlist(url, shuffle=False, auto_radio=True):
+    sync_ytdlp_config()
     mpv_cmd = [
         "mpv",
         "--no-video",
@@ -476,6 +588,7 @@ def extract_video_link(page_url):
     return None, page_url
 
 def get_youtube_direct_stream(url, mode="1"):
+    sync_ytdlp_config()
     if mode == "2":
         print("[*] Mengambil format single-stream 360p (Audio + Video)...")
         cmd = ["yt-dlp", "-g", "-f", "18", url]
@@ -544,16 +657,25 @@ def stream_media(url, yt_mode="1"):
         print(f"[!] Gagal membuka player: {e}")
 
 def main():
+    # Jalankan pengecekan sesi Google satu kali di awal sebelum menu tampil
+    setup_google_session(force=False)
+
     while True:
         os.system('clear' if os.name == 'posix' else 'cls')
+        cfg = load_session_config() or {}
+        status_sesi = "Aktif (Google Cookies)" if cfg.get("mode") == "google_cookies" and os.path.exists(COOKIES_FILE) else "Aktif (Client iOS/TV)"
+
         print("==================================================")
-        print("     SILENT-STREAM (SPOTIFY INTL-ID & RADIO v19)  ")
+        print("     SILENT-STREAM (ONE-TIME SESSION v20)         ")
         print("==================================================")
-        print("1. Stream Video (Otakudesu / Episode / YT)")
-        print("2. Stream Audio & Auto-Radio (YT Music / Spotify)")
-        print("0. Keluar")
+        print(f" Status Sesi : {status_sesi}")
+        print("--------------------------------------------------")
+        print(" 1. Stream Video (Otakudesu / Episode / YT)")
+        print(" 2. Stream Audio & Auto-Radio (YT Music / Spotify)")
+        print(" 3. Ganti / Perbarui Sesi Akun Google")
+        print(" 0. Keluar")
         
-        choice = input("\nPilihan [1/2/0]: ").strip()
+        choice = input("\nPilihan [1/2/3/0]: ").strip()
 
         if choice in ["0", "exit", "q"]:
             break
@@ -587,6 +709,9 @@ def main():
                     break
                 if url:
                     play_audio_playlist(url, shuffle=is_shuffle, auto_radio=is_radio)
+
+        elif choice == "3":
+            setup_google_session(force=True)
 
 if __name__ == "__main__":
     main()
