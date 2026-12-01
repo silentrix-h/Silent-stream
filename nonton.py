@@ -31,14 +31,43 @@ def ensure_dirs():
     os.makedirs(BASE_DIR, exist_ok=True)
     os.makedirs(YTDLP_CONFIG_DIR, exist_ok=True)
 
+def clean_cookies_file():
+    """Membersihkan karakter CRLF (\r) atau spasi berlebih dari hasil copy-paste browser HP."""
+    if not os.path.exists(COOKIES_FILE):
+        return False
+    try:
+        with open(COOKIES_FILE, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read().replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not content:
+            return False
+        with open(COOKIES_FILE, "w", encoding="utf-8") as f:
+            f.write(content + "\n")
+        os.chmod(COOKIES_FILE, 0o600)
+        return True
+    except Exception:
+        return False
+
 def sync_ytdlp_config():
-    """Menyinkronkan pengaturan anti-bot & cookies ke konfigurasi global yt-dlp dan mpv."""
+    """Menyinkronkan pengaturan klien & cookies ke konfigurasi global yt-dlp dan mpv."""
     ensure_dirs()
-    lines = [
-        '--extractor-args "youtube:player_client=ios,tv"'
-    ]
-    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
-        lines.append(f'--cookies "{COOKIES_FILE}"')
+    cfg = load_session_config() or {}
+    has_valid_cookies = (
+        cfg.get("mode") == "google_cookies"
+        and os.path.exists(COOKIES_FILE)
+        and os.path.getsize(COOKIES_FILE) > 0
+    )
+
+    if has_valid_cookies:
+        # Klien tv, mweb, web_safari mendukung cookies tanpa memicu error 'page needs to be reloaded'
+        lines = [
+            '--extractor-args "youtube:player_client=tv,mweb,web_safari"',
+            f'--cookies "{COOKIES_FILE}"'
+        ]
+    else:
+        # Klien ios, tv dipakai khusus saat mode tanpa login
+        lines = [
+            '--extractor-args "youtube:player_client=ios,tv"'
+        ]
 
     with open(YTDLP_CONFIG_FILE, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -63,8 +92,40 @@ def save_session_config(mode, account_label="Default"):
         json.dump(data, f, indent=4)
     sync_ytdlp_config()
 
+def edit_cookies_directly():
+    """Membuka editor nano langsung ke file cookies.txt agar tinggal tempel hasil copy ekstensi."""
+    ensure_dirs()
+    if not os.path.exists(COOKIES_FILE):
+        with open(COOKIES_FILE, "w", encoding="utf-8") as f:
+            f.write("")
+
+    print("\n--- EDITOR FILE COOKIES.TXT ---")
+    print("1. Jika file masih berisi cookies lama, hapus dulu (tahan Ctrl+K).")
+    print("2. Tempel (Paste) hasil Copy dari ekstensi 'Get cookies.txt LOCALLY'.")
+    print("3. Simpan & keluar: tekan Ctrl+O -> Enter -> Ctrl+X.")
+    input("\nTekan Enter untuk membuka editor...")
+
+    editor = "nano" if shutil.which("nano") else "vi"
+    subprocess.run([editor, COOKIES_FILE])
+
+    if clean_cookies_file():
+        save_session_config("google_cookies", "cookies.txt")
+        print("\n[✓] File cookies.txt berhasil disimpan & Sesi Google diaktifkan!")
+    else:
+        print("\n[!] File cookies.txt masih kosong. Sesi belum diubah.")
+    input("Tekan Enter untuk kembali...")
+
+def update_ytdlp_engine():
+    """Memperbarui yt-dlp ke versi terbaru untuk mengatasi perubahan sistem YouTube."""
+    print("\n[*] Memperbarui yt-dlp ke versi terbaru...")
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-U", "yt-dlp"], check=False)
+        print("\n[✓] Proses update yt-dlp selesai!")
+    except Exception as e:
+        print(f"\n[!] Gagal menjalankan update: {e}")
+    input("Tekan Enter untuk kembali...")
+
 def find_downloaded_cookies():
-    """Mencari file cookies.txt terbaru secara otomatis di penyimpanan HP."""
     search_dirs = [
         "/sdcard/Download",
         os.path.expanduser("~/storage/downloads"),
@@ -82,7 +143,6 @@ def find_downloaded_cookies():
     return None
 
 def setup_google_session(force=False):
-    """Setup sesi akun Google satu kali sebelum masuk ke menu utama."""
     ensure_dirs()
     cfg = load_session_config()
 
@@ -94,27 +154,29 @@ def setup_google_session(force=False):
     print("==================================================")
     print("       SETUP SESI AKUN GOOGLE (SEKALI SAJA)       ")
     print("==================================================")
-    print("Agar YouTube / YT Music tidak meminta verifikasi")
-    print("bot saat memutar Auto-Radio atau playlist panjang,")
-    print("pilih metode sesi di bawah ini (cukup 1x):\n")
-    print("1. Hubungkan Akun Google via cookies.txt (Paling Kebal Bot)")
-    print("2. Lanjut Tanpa Login (Pakai jalur klien iOS/TV)")
+    print("Pilih metode sesi untuk memutar YouTube / YT Music:\n")
+    print("1. Tempel Isi Cookies Langsung via Editor (Paling Praktis)")
+    print("2. Impor dari File cookies.txt di Penyimpanan")
+    print("3. Lanjut Tanpa Login (Pakai jalur klien iOS/TV)")
     
-    choice = input("\nPilihan [1/2]: ").strip()
+    choice = input("\nPilihan [1/2/3]: ").strip()
 
     if choice == "1":
-        # Cek dulu apakah ~/silent-stream/cookies.txt sudah ada dan tidak kosong
+        edit_cookies_directly()
+        if not load_session_config():
+            save_session_config("guest_ios_tv", "Guest (iOS/TV)")
+
+    elif choice == "2":
         if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
             print(f"\n[✓] Terdeteksi file cookies lokal: {COOKIES_FILE}")
             use_local = input("Gunakan file cookies ini sekarang? [Y/n]: ").strip().lower()
             if use_local != 'n':
-                os.chmod(COOKIES_FILE, 0o600)
+                clean_cookies_file()
                 save_session_config("google_cookies", "cookies.txt")
-                print("\n[✓] Akun Google berhasil tertaut! Besok tidak perlu login lagi.")
+                print("\n[✓] Akun Google berhasil tertaut!")
                 input("Tekan Enter untuk masuk ke Menu Utama...")
                 return
 
-        # Cek otomatis di folder Download HP
         auto_file = find_downloaded_cookies()
         if auto_file:
             print(f"\n[✓] Terdeteksi file cookies di HP: {auto_file}")
@@ -122,36 +184,33 @@ def setup_google_session(force=False):
             if use_auto != 'n':
                 if os.path.abspath(auto_file) != os.path.abspath(COOKIES_FILE):
                     shutil.copy2(auto_file, COOKIES_FILE)
-                os.chmod(COOKIES_FILE, 0o600)
+                clean_cookies_file()
                 save_session_config("google_cookies", os.path.basename(auto_file))
-                print("\n[✓] Akun Google berhasil tertaut! Besok tidak perlu login lagi.")
+                print("\n[✓] Akun Google berhasil tertaut!")
                 input("Tekan Enter untuk masuk ke Menu Utama...")
                 return
 
-        print("\n--- INPUT PATH MANUAL ---")
-        print("Pastikan file cookies.txt tidak kosong (0 byte).")
-        manual_path = input("Tempel path file cookies.txt: ").strip().strip('"').strip("'")
+        manual_path = input("\nTempel path file cookies.txt: ").strip().strip('"').strip("'")
         if manual_path:
             manual_path = os.path.expanduser(manual_path)
 
         if manual_path and os.path.exists(manual_path) and os.path.getsize(manual_path) > 0:
             if os.path.abspath(manual_path) != os.path.abspath(COOKIES_FILE):
                 shutil.copy2(manual_path, COOKIES_FILE)
-            os.chmod(COOKIES_FILE, 0o600)
+            clean_cookies_file()
             save_session_config("google_cookies", os.path.basename(manual_path))
-            print("\n[✓] Akun Google berhasil tertaut! Besok tidak perlu login lagi.")
+            print("\n[✓] Akun Google berhasil tertaut!")
         else:
-            print("\n[!] File tidak ditemukan atau isinya kosong. Sementara beralih ke Mode Tanpa Login (iOS/TV).")
+            print("\n[!] File tidak ditemukan. Beralih ke Mode Tanpa Login (iOS/TV).")
             save_session_config("guest_ios_tv", "Guest (iOS/TV)")
         input("Tekan Enter untuk masuk ke Menu Utama...")
 
     else:
         save_session_config("guest_ios_tv", "Guest (iOS/TV)")
-        print("\n[✓] Mode Tanpa Login (iOS/TV) disimpan! Besok langsung masuk menu.")
+        print("\n[✓] Mode Tanpa Login (iOS/TV) disimpan!")
         input("Tekan Enter untuk masuk ke Menu Utama...")
 
 def start_local_proxy(remote_url, referer_url, port=8888):
-    """Proxy lokal sementara di 127.0.0.1 agar pemutar HP bisa memutar video CDN terproteksi."""
     global server_instance
     if server_instance:
         try:
@@ -235,13 +294,11 @@ def is_episode_url(url):
     return False
 
 def normalize_spotify_url(url):
-    """Membersihkan parameter ?si= dan prefix regional /intl-xx/ agar URL Spotify standar."""
     clean = url.split('?')[0]
     clean = re.sub(r'/intl-[a-zA-Z-]+/', '/', clean)
     return clean
 
 def parse_spotify_url(spotify_url):
-    """Mengambil daftar lagu dari Spotify (mendukung /intl-id/, single track, album, & playlist)."""
     print("[*] Membaca informasi lagu dari Spotify...")
     tracks = []
     clean_url = normalize_spotify_url(spotify_url)
@@ -676,19 +733,21 @@ def main():
     while True:
         os.system('clear' if os.name == 'posix' else 'cls')
         cfg = load_session_config() or {}
-        status_sesi = "Aktif (Google Cookies)" if cfg.get("mode") == "google_cookies" and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0 else "Aktif (Client iOS/TV)"
+        has_cookies = cfg.get("mode") == "google_cookies" and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
+        status_sesi = "Aktif (Google Cookies)" if has_cookies else "Aktif (Client iOS/TV)"
 
         print("==================================================")
-        print("     SILENT-STREAM (ONE-TIME SESSION v21)         ")
+        print("     SILENT-STREAM (ONE-TIME SESSION v22)         ")
         print("==================================================")
         print(f" Status Sesi : {status_sesi}")
         print("--------------------------------------------------")
         print(" 1. Stream Video (Otakudesu / Episode / YT)")
         print(" 2. Stream Audio & Auto-Radio (YT Music / Spotify)")
-        print(" 3. Ganti / Perbarui Sesi Akun Google")
+        print(" 3. Tempel / Edit File cookies.txt (Buka Editor)")
+        print(" 4. Pengaturan Sesi & Update yt-dlp")
         print(" 0. Keluar")
         
-        choice = input("\nPilihan [1/2/3/0]: ").strip()
+        choice = input("\nPilihan [1/2/3/4/0]: ").strip()
 
         if choice in ["0", "exit", "q"]:
             break
@@ -724,7 +783,17 @@ def main():
                     play_audio_playlist(url, shuffle=is_shuffle, auto_radio=is_radio)
 
         elif choice == "3":
-            setup_google_session(force=True)
+            edit_cookies_directly()
+
+        elif choice == "4":
+            print("\n--- PENGATURAN SESI & MAINTENANCE ---")
+            print("1. Ganti / Atur Ulang Mode Sesi")
+            print("2. Update yt-dlp (Perbaiki error reload / YouTube berubah)")
+            sub = input("Pilihan [1/2]: ").strip()
+            if sub == "1":
+                setup_google_session(force=True)
+            elif sub == "2":
+                update_ytdlp_engine()
 
 if __name__ == "__main__":
     main()
