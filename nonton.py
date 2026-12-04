@@ -410,20 +410,25 @@ def fetch_playlist_video_ids(playlist_url, limit=20):
         pass
     return ids
 
-def fetch_auto_radio_items(vid_id, query_label="", limit=12):
-    """Mengambil daftar lagu berbeda untuk Auto-Radio (menghindari variasi/cover lagu yang sama)."""
-    items = []
-    seen_ids = {vid_id}
-    seen_titles = set()
+def fetch_auto_radio_items(vid_id, query_label="", limit=12, seen_ids=None, seen_titles=None, avoid_song_title=""):
+    """Mengambil daftar lagu berbeda untuk Auto-Radio secara berkelanjutan."""
+    if seen_ids is None:
+        seen_ids = set()
+    if seen_titles is None:
+        seen_titles = set()
 
-    song_title = ""
+    seen_ids.add(vid_id)
+    items = []
+
+    song_title = avoid_song_title.strip().lower()
     artist_name = ""
     if " - " in query_label:
         parts = query_label.split(" - ", 1)
-        song_title = parts[0].strip().lower()
+        if not song_title:
+            song_title = parts[0].strip().lower()
         artist_name = parts[1].strip().lower()
         seen_titles.add(song_title)
-    elif query_label:
+    elif query_label and not song_title:
         song_title = query_label.strip().lower()
         seen_titles.add(song_title)
 
@@ -451,6 +456,7 @@ def fetch_auto_radio_items(vid_id, query_label="", limit=12):
     if song_title and not artist_name:
         search_terms.append(f"{song_title} playlist music")
     search_terms.append("popular music songs")
+    search_terms.append("top hits music playlist")
 
     for term in search_terms:
         try:
@@ -459,8 +465,8 @@ def fetch_auto_radio_items(vid_id, query_label="", limit=12):
                 "--ignore-config",
                 "--extractor-args", "youtube:player_client=web",
                 "--flat-playlist",
-                "--playlist-end", str(limit + 8),
-                f"ytsearch{limit + 8}:{term}",
+                "--playlist-end", str(limit + 10),
+                f"ytsearch{limit + 10}:{term}",
                 "--print", "%(id)s\t%(title)s",
                 "--no-warnings"
             ]
@@ -621,6 +627,11 @@ def play_audio_playlist(url, shuffle=False, auto_radio=True):
         print("[!] Info: 'nodejs' belum terpasang. Jika muncul error YouTube, jalankan: pkg install nodejs -y")
 
     queue = []
+    seen_ids = set()
+    seen_titles = set()
+    seed_vid_id = ""
+    seed_label = ""
+    seed_song_title = ""
 
     if is_spotify(url):
         tracks = parse_spotify_url(url)
@@ -634,17 +645,29 @@ def play_audio_playlist(url, shuffle=False, auto_radio=True):
             if not vid_id:
                 print("[!] Gagal menemukan video YouTube untuk lagu tersebut.\n")
                 return
+            seed_vid_id = vid_id
+            seed_label = tracks[0]
+            seed_song_title = tracks[0].split(" - ", 1)[0].strip().lower() if " - " in tracks[0] else tracks[0].strip().lower()
+            seen_ids.add(vid_id)
             queue.append((f"https://www.youtube.com/watch?v={vid_id}", tracks[0]))
             if auto_radio:
                 print(f"[✓] Video ID ditemukan ({vid_id}) -> Mengambil antrean Auto-Radio...")
-                radio_items = fetch_auto_radio_items(vid_id, query_label=tracks[0], limit=12)
-                print(f"[✓] Antrean Auto-Radio siap: +{len(radio_items)} lagu lanjutan.")
+                radio_items = fetch_auto_radio_items(
+                    vid_id,
+                    query_label=tracks[0],
+                    limit=12,
+                    seen_ids=seen_ids,
+                    seen_titles=seen_titles,
+                    avoid_song_title=seed_song_title
+                )
+                print(f"[✓] Antrean Auto-Radio siap: +{len(radio_items)} lagu lanjutan (auto-refill aktif).")
                 queue.extend(radio_items)
         else:
             print(f"[✓] Berhasil memuat {len(tracks)} lagu dari Spotify! Mengonversi ke antrean...")
             for query in tracks:
                 vid_id = search_yt_video_id(query)
-                if vid_id:
+                if vid_id and vid_id not in seen_ids:
+                    seen_ids.add(vid_id)
                     queue.append((f"https://www.youtube.com/watch?v={vid_id}", query))
 
     elif is_youtube(url):
@@ -653,15 +676,27 @@ def play_audio_playlist(url, shuffle=False, auto_radio=True):
             print("[*] Terdeteksi Playlist YouTube / YT Music! Mengambil daftar lagu...")
             pl_ids = fetch_playlist_video_ids(url, limit=25)
             for pid in pl_ids:
-                queue.append((f"https://www.youtube.com/watch?v={pid}", f"YT ({pid})"))
+                if pid not in seen_ids:
+                    seen_ids.add(pid)
+                    queue.append((f"https://www.youtube.com/watch?v={pid}", f"YT ({pid})"))
             if not queue and vid_id:
+                seen_ids.add(vid_id)
                 queue.append((f"https://www.youtube.com/watch?v={vid_id}", f"YT ({vid_id})"))
         elif vid_id:
+            seed_vid_id = vid_id
+            seed_label = f"YT ({vid_id})"
+            seen_ids.add(vid_id)
             queue.append((f"https://www.youtube.com/watch?v={vid_id}", f"YT ({vid_id})"))
             if auto_radio:
                 print("[*] Lagu tunggal terdeteksi -> Mengambil antrean Auto-Radio...")
-                radio_items = fetch_auto_radio_items(vid_id, query_label="", limit=12)
-                print(f"[✓] Antrean Auto-Radio siap: +{len(radio_items)} lagu lanjutan.")
+                radio_items = fetch_auto_radio_items(
+                    vid_id,
+                    query_label="",
+                    limit=12,
+                    seen_ids=seen_ids,
+                    seen_titles=seen_titles
+                )
+                print(f"[✓] Antrean Auto-Radio siap: +{len(radio_items)} lagu lanjutan (auto-refill aktif).")
                 queue.extend(radio_items)
         else:
             queue.append((url, url))
@@ -682,12 +717,35 @@ def play_audio_playlist(url, shuffle=False, auto_radio=True):
     print(" [q] di mpv : Lanjut ke lagu berikutnya   |   [Ctrl+C] : Hentikan antrean\n")
 
     try:
-        for idx, (item_url, item_label) in enumerate(queue, 1):
-            print(f"[{idx}/{len(queue)}] ", end="")
+        idx = 0
+        while idx < len(queue):
+            item_url, item_label = queue[idx]
+            print(f"[{idx + 1}/{len(queue)}] ", end="")
             status = stream_single_yt_piped(item_url, label=item_label)
             if status == "bot_check":
                 fresh_session_reset(auto_triggered=True)
                 break
+
+            idx += 1
+            remaining = len(queue) - idx
+            if auto_radio and remaining <= 2:
+                refill_vid = extract_yt_video_id(item_url) or seed_vid_id
+                refill_label = item_label if item_label and not item_label.startswith("Radio (") else seed_label
+                if refill_vid:
+                    print("\n[*] Mengisi otomatis antrean Auto-Radio berikutnya...")
+                    more_items = fetch_auto_radio_items(
+                        refill_vid,
+                        query_label=refill_label,
+                        limit=12,
+                        seen_ids=seen_ids,
+                        seen_titles=seen_titles,
+                        avoid_song_title=seed_song_title
+                    )
+                    if more_items:
+                        if shuffle:
+                            random.shuffle(more_items)
+                        queue.extend(more_items)
+                        print(f"[✓] +{len(more_items)} lagu baru ditambahkan ke antrean!\n")
     except KeyboardInterrupt:
         print("\n[*] Pemutaran dihentikan.\n")
     except FileNotFoundError:
@@ -1011,7 +1069,7 @@ def main():
         js_status = get_js_runtime() or "Tidak Ada (Install nodejs!)"
 
         print("==================================================")
-        print("     SILENT-STREAM (ONE-TIME SESSION v36)         ")
+        print("     SILENT-STREAM (ONE-TIME SESSION v37)         ")
         print("==================================================")
         print(f" Status Sesi : {status_sesi}")
         print(f" JS Runtime  : {js_status}")
